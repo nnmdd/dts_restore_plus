@@ -1232,6 +1232,255 @@ static void test_hbr (void)
   g_print ("ok   dtsddp: high bitrate only when asked, set up and leased; 768 kHz bursts, lease released\n");
 }
 
+/* ---- TrueHD stand-in fallback decoder and host test ---- */
+typedef struct { GstElement parent; GstPad *sinkpad, *srcpad; } FakeThdDec;
+typedef struct { GstElementClass parent; } FakeThdDecClass;
+G_DEFINE_TYPE (FakeThdDec, fake_thd_dec, GST_TYPE_ELEMENT)
+static guint thd_fallback_bufs;
+
+static GstFlowReturn fake_thd_dec_chain (GstPad *pad, GstObject *parent, GstBuffer *buffer)
+{
+  (void) pad; (void) parent;
+  thd_fallback_bufs++;
+  gst_buffer_unref (buffer);
+  return GST_FLOW_OK;
+}
+static gboolean fake_thd_dec_event (GstPad *pad, GstObject *parent, GstEvent *event)
+{
+  FakeThdDec *self = (FakeThdDec *) parent;
+  if (GST_EVENT_TYPE (event) != GST_EVENT_CAPS)
+    return gst_pad_event_default (pad, parent, event);
+  GstCaps *caps = gst_caps_from_string ("audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2");
+  gst_event_unref (event);
+  gboolean ret = gst_pad_push_event (self->srcpad, gst_event_new_caps (caps));
+  gst_caps_unref (caps);
+  return ret;
+}
+static void fake_thd_dec_class_init (FakeThdDecClass *klass)
+{
+  static GstStaticPadTemplate sink_t = GST_STATIC_PAD_TEMPLATE ("sink", GST_PAD_SINK, GST_PAD_ALWAYS,
+      GST_STATIC_CAPS ("audio/x-true-hd"));
+  static GstStaticPadTemplate src_t = GST_STATIC_PAD_TEMPLATE ("src", GST_PAD_SRC, GST_PAD_ALWAYS,
+      GST_STATIC_CAPS ("audio/x-raw"));
+  gst_element_class_add_static_pad_template (GST_ELEMENT_CLASS (klass), &sink_t);
+  gst_element_class_add_static_pad_template (GST_ELEMENT_CLASS (klass), &src_t);
+  gst_element_class_set_static_metadata (GST_ELEMENT_CLASS (klass), "fake truehddec",
+      "Codec/Decoder/Audio", "stands in for C1 truehddec", "test");
+}
+static void fake_thd_dec_init (FakeThdDec *self)
+{
+  self->sinkpad = gst_pad_new_from_template (
+      gst_element_class_get_pad_template (GST_ELEMENT_GET_CLASS (self), "sink"), "sink");
+  gst_pad_set_chain_function (self->sinkpad, fake_thd_dec_chain);
+  gst_pad_set_event_function (self->sinkpad, fake_thd_dec_event);
+  gst_element_add_pad (GST_ELEMENT (self), self->sinkpad);
+  self->srcpad = gst_pad_new_from_template (
+      gst_element_class_get_pad_template (GST_ELEMENT_GET_CLASS (self), "src"), "src");
+  gst_element_add_pad (GST_ELEMENT (self), self->srcpad);
+}
+
+static void start_truehd (const gchar *mode)
+{
+  GstSegment segment;
+  GstCaps *caps = gst_caps_from_string ("audio/x-true-hd,framed=true,rate=48000,channels=6");
+  marker (mode);
+  g_unlink (ROUTE_LOG);
+  g_string_set_size (seen, 0);
+  g_string_set_size (dec_seen, 0);
+  g_ptr_array_set_size (sunk, 0);
+  g_array_set_size (fed, 0);
+  decs_made = 0;
+  thd_fallback_bufs = 0;
+  player = gst_pipeline_new ("player");
+  g_object_set (player, "auto-flush-bus", FALSE, NULL);
+  bin = (GstDtsDdp *) gst_element_factory_make ("truehdddp", NULL);
+  g_assert_nonnull (bin);
+  sink = gst_element_factory_make ("audiosink", NULL);
+  gst_bin_add_many (GST_BIN (player), GST_ELEMENT (bin), sink, NULL);
+  g_assert_true (gst_element_link (GST_ELEMENT (bin), sink));
+  input = gst_pad_new ("src", GST_PAD_SRC);
+  gst_pad_set_active (input, TRUE);
+  g_assert_cmpint (gst_pad_link (input, bin->sinkpad), ==, GST_PAD_LINK_OK);
+  g_assert_cmpint (gst_element_set_state (player, GST_STATE_PLAYING), ==, GST_STATE_CHANGE_ASYNC);
+  push_event (gst_event_new_stream_start ("t"));
+  push_event (gst_event_new_caps (caps));
+  gst_caps_unref (caps);
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  push_event (gst_event_new_segment (&segment));
+}
+
+static GByteArray *build_truehd_mat_ref (const guint8 *buf, gsize size, GArray *aus)
+{
+  AVFormatContext *mux = ddp_muxer (DDP_HBR_RATE, TRUE);
+  AVPacket *pkt = av_packet_alloc ();
+  GByteArray *out = g_byte_array_new ();
+  gsize off = 0;
+
+  g_assert_nonnull (mux);
+  while (off + 4 <= size) {
+    gsize len = (GST_READ_UINT16_BE (buf + off) & 0xfff) * 2;
+    guint8 *data = NULL;
+    gint n;
+    g_assert_cmpint (len, >=, 8);
+    g_assert_cmpint (off + len, <=, size);
+    if (aus) {
+      g_array_append_val (aus, off);
+      g_array_append_val (aus, len);
+    }
+    g_assert_cmpint (avio_open_dyn_buf (&mux->pb), >=, 0);
+    pkt->data = (guint8 *) (buf + off);
+    pkt->size = (int) len;
+    pkt->pts = pkt->dts = AV_NOPTS_VALUE;
+    g_assert_cmpint (av_write_frame (mux, pkt), >=, 0);
+    pkt->data = NULL;
+    pkt->size = 0;
+    n = avio_close_dyn_buf (mux->pb, &data);
+    mux->pb = NULL;
+    if (n > 0)
+      g_byte_array_append (out, data, (guint) n);
+    av_free (data);
+    off += len;
+  }
+  av_packet_free (&pkt);
+  avformat_free_context (mux);
+  return out;
+}
+
+static void test_truehd (const gchar *dir)
+{
+  gchar *path = g_build_filename (dir, "hdmv-ac3", "fixtures", "expected.truehd", NULL);
+  guint8 *thd = NULL;
+  gsize thd_size = 0;
+  GArray *aus = g_array_new (FALSE, FALSE, sizeof (gsize));
+  GByteArray *mat_ref;
+  guint n_aus, expected_chunks;
+  gchar *lease = NULL;
+
+  g_assert_true (g_file_get_contents (path, (gchar **) &thd, &thd_size, NULL));
+  g_free (path);
+  mat_ref = build_truehd_mat_ref (thd, thd_size, aus);
+  n_aus = aus->len / 2;
+  g_assert_cmpuint (n_aus, >=, 192);
+  g_assert_cmpuint (mat_ref->len, >=, 5 * DDP_HBR_CHUNK);
+  expected_chunks = mat_ref->len / DDP_HBR_CHUNK;
+
+  g_assert_true (gst_element_register (NULL, "truehddec", GST_RANK_NONE, fake_thd_dec_get_type ()));
+  g_mkdir_with_parents (DDP_PARAMS, 0700);
+  param ("es_ch", "8\n");
+  param ("es_rate", "192000\n");
+  param ("es_out", "1\n");
+
+  /* Gate 1: TrueHD requires HBR; without the marker it stays on truehddec. */
+  g_unlink (DDP_HBR_MARKER);
+  start_truehd ("2");
+  g_assert_cmpint (push_data (thd + g_array_index (aus, gsize, 0), g_array_index (aus, gsize, 1), 0, FALSE),
+      ==, GST_FLOW_OK);
+  g_assert_cmpint (decs_made, ==, 0);
+  g_assert_null (bin->conv);
+  g_assert_cmpint (thd_fallback_bufs, ==, 1);
+  g_assert_cmpint (logged ("ddp: not used: TrueHD requires high bitrate\n"), ==, 1);
+  stop ();
+
+  /* Enable HBR + lease. */
+  g_assert_true (g_file_set_contents (DDP_HBR_MARKER, "", 0, NULL));
+  g_assert_true (g_file_set_contents (DDP_LEASE, "0", -1, NULL));
+
+  /* Gate 2: 44.1 kHz family TrueHD is refused and falls back to truehddec. */
+  {
+    gsize au0_len = g_array_index (aus, gsize, 1);
+    guint8 *au44 = g_memdup (thd, au0_len);
+    au44[8] = (au44[8] & 0x0f) | (8 << 4);
+    start_truehd ("2");
+    g_assert_cmpint (push_data (au44, au0_len, 0, FALSE), ==, GST_FLOW_OK);
+    g_assert_cmpint (decs_made, ==, 0);
+    g_assert_null (bin->conv);
+    g_assert_cmpint (bin->lease_fd, ==, -1);
+    g_assert_cmpint (thd_fallback_bufs, ==, 1);
+    g_assert_cmpint (logged ("ddp: not used: TrueHD rate outside the 48 kHz family\n"), ==, 1);
+    stop ();
+    g_free (au44);
+  }
+
+  /* Full-rate MAT 2.0 over HBR: 8 MAT bursts (61440 B) == 5 carrier chunks (98304 B). */
+  set_output (2, 1, 8, 0, 0);
+  start_truehd ("2");
+  g_object_set (sink, "index", 1, NULL);
+  for (guint i = 0; i < n_aus; i++) {
+    gsize off = g_array_index (aus, gsize, i * 2);
+    gsize len = g_array_index (aus, gsize, i * 2 + 1);
+    GstClockTime pts = (GstClockTime) i * GST_SECOND / 1200;
+    g_assert_cmpint (push_data (thd + off, len, pts, FALSE), ==, GST_FLOW_OK);
+  }
+  g_assert_cmpint (logged ("ddp: high bitrate on\n"), ==, 1);
+  g_assert_cmpint (bin->lease_fd, >=, 0);
+  g_assert_true (g_file_get_contents (DDP_LEASE, &lease, NULL, NULL));
+  g_assert_cmpstr (lease, ==, "2");
+  g_assert_true (output_is (2, 5, 0, 0, 0));
+  g_assert_cmpuint (count (TRUE), ==, expected_chunks);
+  g_assert_cmpuint (fed->len, ==, expected_chunks);
+  for (guint i = 0; i < expected_chunks; i++) {
+    g_assert_cmpuint (g_array_index (fed, GstClockTime, i), ==, (GstClockTime) i * DDP_GROUP);
+    g_assert_true (holds (nth (i, TRUE), mat_ref->data + (gsize) i * DDP_HBR_CHUNK, DDP_HBR_CHUNK));
+  }
+  g_assert_true (all (nth (0, FALSE), 0x11));
+
+  /* Seek: FLUSH_STOP resets MAT accumulator and queue, new timeline starts cleanly. */
+  g_ptr_array_set_size (sunk, 0);
+  g_array_set_size (fed, 0);
+  push_event (gst_event_new_flush_start ());
+  push_event (gst_event_new_flush_stop (TRUE));
+  {
+    GstSegment seg;
+    gst_segment_init (&seg, GST_FORMAT_TIME);
+    push_event (gst_event_new_segment (&seg));
+  }
+  for (guint i = 0; i < n_aus; i++) {
+    gsize off = g_array_index (aus, gsize, i * 2);
+    gsize len = g_array_index (aus, gsize, i * 2 + 1);
+    GstClockTime pts = 10 * GST_SECOND + (GstClockTime) i * GST_SECOND / 1200;
+    g_assert_cmpint (push_data (thd + off, len, pts, FALSE), ==, GST_FLOW_OK);
+  }
+  g_assert_cmpuint (count (TRUE), ==, expected_chunks);
+  g_assert_cmpuint (g_array_index (fed, GstClockTime, 0), ==, 10 * GST_SECOND);
+  g_assert_true (holds (nth (0, TRUE), mat_ref->data, DDP_HBR_CHUNK));
+  stop ();
+  /* eARC output word restored on stop. */
+  g_assert_true (output_is (2, 1, 8, 0, 0));
+  set_output (2, 5, 0, 0, 0);
+
+  /* EOS pads a partial tail (2 MAT bursts = 122880 B -> 1 full chunk + 24576 B tail). */
+  start_truehd ("2");
+  g_object_set (sink, "index", 1, NULL);
+  for (guint i = 0; i < n_aus && bin->groups == 0; i++) {
+    gsize off = g_array_index (aus, gsize, i * 2);
+    gsize len = g_array_index (aus, gsize, i * 2 + 1);
+    GstClockTime pts = (GstClockTime) i * GST_SECOND / 1200;
+    g_assert_cmpint (push_data (thd + off, len, pts, FALSE), ==, GST_FLOW_OK);
+  }
+  g_assert_cmpuint (bin->groups, ==, 1);
+  {
+    guint before = count (TRUE);
+    guint8 *tail_ref = g_malloc0 (DDP_HBR_CHUNK);
+    gsize tail_len = 2 * DDP_MAT_BURST - DDP_HBR_CHUNK;
+    memcpy (tail_ref, mat_ref->data + DDP_HBR_CHUNK, tail_len);
+    push_event (gst_event_new_eos ());
+    g_assert_cmpuint (count (TRUE), ==, before + 1);
+    g_assert_true (holds (nth (before, TRUE), tail_ref, DDP_HBR_CHUNK));
+    g_free (tail_ref);
+  }
+  stop ();
+
+  g_free (lease);
+  g_unlink (DDP_HBR_MARKER);
+  g_unlink (DDP_LEASE);
+  param ("es_ch", NULL); param ("es_rate", NULL); param ("es_out", NULL);
+  g_rmdir (DDP_PARAMS);
+  g_byte_array_unref (mat_ref);
+  g_array_unref (aus);
+  g_free (thd);
+  g_print ("ok   truehdddp: HBR gate, 44.1 kHz gate, MAT 2.0 byte-exact over 98304 B carrier, seek, EOS\n");
+}
+
 int main (int argc, char **argv)
 {
   gsize in_size, ref_size;
@@ -1279,6 +1528,7 @@ int main (int argc, char **argv)
   test_control ();
   test_async ();
   test_hbr ();
+  test_truehd (argv[1]);
 
   g_ptr_array_unref (sunk);
   g_string_free (seen, TRUE);
