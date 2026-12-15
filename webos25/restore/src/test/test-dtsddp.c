@@ -1380,8 +1380,18 @@ static void test_truehd (const gchar *dir)
     g_assert_null (bin->conv);
     g_assert_cmpuint (count (FALSE), ==, 1);
     g_assert_true (all (nth (0, FALSE), 0x00));
-    g_assert_cmpint (gst_element_get_state (player, &state, NULL, 0), ==, GST_STATE_CHANGE_SUCCESS);
+    g_assert_cmpuint (gst_buffer_get_size (nth (0, FALSE)), ==, 160);
+    g_assert_cmpint (gst_element_get_state (player, &state, NULL, GST_SECOND), ==, GST_STATE_CHANGE_SUCCESS);
     g_assert_cmpint (state, ==, GST_STATE_PLAYING);
+    /* Multi-AU buffer (4 AUs packed together) produces 4 * 160 = 640 bytes of silence. */
+    {
+      gsize off0 = g_array_index (aus, gsize, 0);
+      gsize end4 = g_array_index (aus, gsize, 6) + g_array_index (aus, gsize, 7);
+      g_assert_cmpint (push_data (thd + off0, end4 - off0, GST_SECOND / 1200, FALSE), ==, GST_FLOW_OK);
+      g_assert_cmpuint (count (FALSE), ==, 2);
+      g_assert_cmpuint (gst_buffer_get_size (nth (1, FALSE)), ==, 4 * 160);
+      g_assert_true (all (nth (1, FALSE), 0x00));
+    }
     stop ();
 
     g_atomic_int_set (&fake_receiver, 0);
@@ -1391,7 +1401,7 @@ static void test_truehd (const gchar *dir)
     g_assert_cmpint (decs_made, ==, 0);
     g_assert_cmpuint (count (FALSE), ==, 1);
     g_assert_true (all (nth (0, FALSE), 0x00));
-    g_assert_cmpint (gst_element_get_state (player, &state, NULL, 0), ==, GST_STATE_CHANGE_SUCCESS);
+    g_assert_cmpint (gst_element_get_state (player, &state, NULL, GST_SECOND), ==, GST_STATE_CHANGE_SUCCESS);
     g_assert_cmpint (state, ==, GST_STATE_PLAYING);
     stop ();
     g_atomic_int_set (&fake_receiver, 1);
