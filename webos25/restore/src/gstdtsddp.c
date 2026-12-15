@@ -766,6 +766,7 @@ truehd2eac3_event (GstPad * pad, GstObject * parent, GstEvent * event)
       return ret;
     }
     case GST_EVENT_STREAM_START:
+      truehd2eac3_drain (self, TRUE);
       gst_adapter_clear (self->adapter);
       self->fifo_len = 0;
       truehd2eac3_reset_mux (self);
@@ -844,12 +845,33 @@ static GstFlowReturn
 truehdsilence_chain (GstPad * pad, GstObject * parent, GstBuffer * buffer)
 {
   GstTruehdSilence *self = (GstTruehdSilence *) parent;
-  GstBuffer *out = gst_buffer_new_allocate (NULL, 160, NULL);
+  GstMapInfo map;
+  guint aus = 0;
+  gsize bytes;
+  GstBuffer *out;
   (void) pad;
 
-  gst_buffer_memset (out, 0, 0, 160);
+  if (gst_buffer_map (buffer, &map, GST_MAP_READ)) {
+    gsize off = 0;
+    while (off + 4 <= map.size) {
+      gsize len = (GST_READ_UINT16_BE (map.data + off) & 0xfff) * 2;
+      if (len < 8 || off + len > map.size)
+        break;
+      aus++;
+      off += len;
+    }
+    gst_buffer_unmap (buffer, &map);
+  }
+  if (!aus)
+    aus = 1;
+  /* 48 kHz S16LE stereo: 40 samples (160 bytes, 1/1200 s) per TrueHD AU. */
+  bytes = (gsize) aus * 160;
+  out = gst_buffer_new_allocate (NULL, bytes, NULL);
+  gst_buffer_memset (out, 0, 0, bytes);
   GST_BUFFER_PTS (out) = GST_BUFFER_PTS (buffer);
-  GST_BUFFER_DURATION (out) = GST_SECOND / 1200;
+  GST_BUFFER_DURATION (out) = GST_BUFFER_DURATION_IS_VALID (buffer)
+      ? GST_BUFFER_DURATION (buffer)
+      : gst_util_uint64_scale_round (aus, GST_SECOND, 1200);
   gst_buffer_unref (buffer);
   return gst_pad_push (self->srcpad, out);
 }
@@ -1064,8 +1086,11 @@ ddp_sink_event (GstPad * pad, GstPadProbeInfo * info, gpointer data)
 static void
 ddp_fall_back (GstDtsDdp * self)
 {
-  lgroute_log ("ddp: %s takes over: %s",
-      self->truehd ? (self->dtsdec ? "truehddec" : "silence") : "dtsdec", self->failed);
+  const gchar *fb = "dtsdec";
+  if (self->truehd)
+    fb = (self->dtsdec && G_TYPE_CHECK_INSTANCE_TYPE (self->dtsdec, gst_truehdsilence_get_type ()))
+        ? "truehdsilence" : (self->dtsdec ? "truehddec" : "silence");
+  lgroute_log ("ddp: %s takes over: %s", fb, self->failed);
   g_mutex_lock (&self->lock);
   self->armed = FALSE;
   g_mutex_unlock (&self->lock);
