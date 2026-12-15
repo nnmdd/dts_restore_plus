@@ -197,8 +197,10 @@ verify() {
 
 verify matroska
 verify dovip7
-strings "\$OUT/libgstmatroska.so" | grep -q 'without our RPU parser' \
+grep -aFq 'without our RPU parser' "\$OUT/libgstmatroska.so" \
   || { echo "ERROR: DV7 gate string missing in libgstmatroska.so"; exit 1; }
+grep -aFq '/run/dts25/p7-dv' "\$OUT/libgstmatroska.so" \
+  || { echo "ERROR: DV7 gate path missing in libgstmatroska.so"; exit 1; }
 echo "BUILD OK"
 EOF
 chmod +x "$CTX/build-inside.sh"
