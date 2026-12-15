@@ -9,6 +9,10 @@
  * Non-P7 streams (plain HEVC, DV Profile 5/8) pass untouched with zero copies.
  * For Profile 7 streams, strips Enhancement Layer NAL units (UNSPEC63) and
  * normalizes RPU NAL units (UNSPEC62) via dovi-rpu-normalize.h / librpu_m.so.
+ *
+ * Activation checks the inner h265parse src caps for dolby-vision and
+ * dolby-vision-profile, relying on LG's h265parse patch that forwards those
+ * fields (upstream GStreamer 1.18+ strips them from src caps).
  */
 #ifdef HAVE_CONFIG_H
 #include "config.h"
@@ -163,6 +167,9 @@ plugin_init (GstPlugin * plugin)
 {
   GST_DEBUG_CATEGORY_INIT (dovip7_debug, "dovip7", 0,
       "Dolby Vision Profile 7 BL+RPU normalizer");
+  /* Registered at GST_RANK_NONE so the wrapper never autoplugs on its own;
+   * the C1 boot script ranks dovip7parse=130 in gstcool.conf only after
+   * verifying /usr/lib/librpu_m.so by SHA-256 and confirming registration. */
   return gst_element_register (plugin, "dovip7parse", GST_RANK_NONE,
       GST_TYPE_DOVIP7);
 }

@@ -8,6 +8,10 @@
 #include <dlfcn.h>
 #include <string.h>
 
+#ifndef DOVI_LIBRPU_PATH
+#define DOVI_LIBRPU_PATH "/usr/lib/librpu_m.so"
+#endif
+
 typedef struct {
   gpointer callback, context;
   gint flags[7]; /* profile, level, CRC, payload, RBSP, MEL, changing sequence */
@@ -28,6 +32,7 @@ typedef struct {
   gboolean failed;
   gboolean parser_initialized;
   guint frames;
+  gint l5_off;
 } DoviNormalize;
 
 /* The failure marker shares the stream state's lifetime without keeping the
@@ -79,12 +84,12 @@ dovi_native_callback (gpointer opaque, gint event, gpointer sequence,
   for (i = 0; i < count; i++) {
     guint8 *block = s->dm + 76 + 264 * i;
     if (block[4] == 5) {
-      if (block[5]) { /* raw/unknown L5 is not the expected native ABI */
+      if (s->l5_off == 8 && block[5]) { /* raw/unknown L5 is not the expected native ABI */
         GST_DEBUG ("P7 native L5 is stored as a raw block");
         s->failed = TRUE;
         return;
       }
-      memcpy (s->active_area, block + 8, sizeof s->active_area);
+      memcpy (s->active_area, block + s->l5_off, sizeof s->active_area);
       has_area = TRUE;
     }
   }
@@ -100,7 +105,7 @@ dovi_native_callback (gpointer opaque, gint event, gpointer sequence,
     memset (block, 0, 264);
     GST_WRITE_UINT32_LE (block, 7); /* four 13-bit offsets, padded to bytes */
     block[4] = 5;
-    memcpy (block + 8, s->active_area, sizeof s->active_area);
+    memcpy (block + s->l5_off, s->active_area, sizeof s->active_area);
     s->dm[74] = count + 1;
   }
   sample[0] = normalized_header;
@@ -146,7 +151,7 @@ dovi_normalize_create (void)
   gint size;
   G_STATIC_ASSERT (sizeof (DoviNativeConf) == 40);
   /* The compatibility gate fingerprints this exact library on the TV. */
-  s->library = dlopen ("/usr/lib/librpu_m.so", RTLD_NOW | RTLD_LOCAL);
+  s->library = dlopen (DOVI_LIBRPU_PATH, RTLD_NOW | RTLD_LOCAL);
   if (!s->library) goto fail;
 #define DOVI_API(member, symbol) \
   do { *(gpointer *) &(member) = dlsym (s->library, symbol); \
@@ -166,8 +171,9 @@ dovi_normalize_create (void)
   conf.flags[5] = 1; /* preserve parsed data; don't classify MEL */
   conf.flags[6] = 1; /* legal sequence changes within a stream */
   size = query (&conf);
-  /* Verified native ABIs: webOS 25 (17354416) and webOS 6.4 / C1 (17082016). */
+  /* Verified native ABIs: webOS 25 (17354416, L5 @ +8) and webOS 6.4 / C1 (17082016, L5 @ +6). */
   if (size != 17354416 && size != 17082016) goto fail;
+  s->l5_off = (size == 17082016) ? 6 : 8;
   s->parser = g_try_malloc0 (size);
   s->dm = g_try_malloc0 (67396);
   s->output = g_byte_array_new ();

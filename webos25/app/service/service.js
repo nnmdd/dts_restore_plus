@@ -1084,9 +1084,6 @@ var W25_COMPAT_SH = [
   "    # C2 43.22.27, G3 43.22.04 and C4 43.21.96: same ABI and parser size, P7 shown as",
   "    # Dolby Vision on the C2 (#83).",
   "    0b9a2d14c354a4219eac35520270b7713bf1450e402adaa1007c60e0737cf39a) ;;",
-  "    # C1 OLED55C1RLA on webOS 6.4.0 (03.41.05): same callback/header/DM/L5 layout,",
-  "    # parser size 17082016; verified on P7 FEL remuxes.",
-  "    2c1217c42728590168f3a29a3e9f95ed382d482423827552f1b6401bb8a738b3) ;;",
   "    *) w25_log \"P7 parser skipped: unrecognized native RPU library\"; return 1 ;;",
   "  esac",
   "  if ! p7_deps=$(LD_LIBRARY_PATH=\"$MYLIBS\" LD_TRACE_LOADED_OBJECTS=1 \"$LD_SO\" \"$MYPARSE\" 2>&1) ||",
@@ -2148,6 +2145,14 @@ var C1_THD_RANK     = "300";
 var C1_THD_FLAG     = "/var/lib/webosbrew/dtsc1/truehd";
 var C1_PT_FLAG      = "/var/lib/webosbrew/dtsc1/passthrough";
 var C1_PT_RUN       = "/run/dtsc1";
+/* C1/G1 Dolby Vision Profile 7: thin GstBin wrapper around stock h265parse.
+ * Registered at GST_RANK_NONE; ranked in gstcool.conf above h265parse (128)
+ * and /run/dts25/p7-dv created only after librpu_m.so SHA-256 and registry
+ * checks pass. In its own dir so init_4.4.sh can scan it without gst116. */
+var C1_DOVIP7       = CX_STATE + "/dovip7";
+var C1_DOVIP7_RANK  = "130";
+var C1_RPU_LIB      = "/usr/lib/librpu_m.so";
+var C1_RPU_SHA256   = "2c1217c42728590168f3a29a3e9f95ed382d482423827552f1b6401bb8a738b3";
 var C2_STATE       = "/var/lib/webosbrew/dtsenabler/c2";
 var C2_GST         = C2_STATE + "/gst";
 var C2_OWNER       = C2_STATE + "/owner";
@@ -3917,21 +3922,34 @@ function cxInitScriptBody() {
     "# the dtsdec above.",
     'THD116=""',
     '[ -f "' + C1_THD + '/libgsttruehddec.so" ] && THD116="' + C1_THD + '"',
+    "# C1/G1 Dolby Vision Profile 7 wrapper: gated on verified librpu_m.so SHA-256.",
+    'P7_DV=' + W25_P7_DV,
+    'DOVIP7=""',
+    'if [ -f "' + C1_DOVIP7 + '/libgstdovip7.so" ]; then',
+    '  rpu_sha=$(sha256sum "' + C1_RPU_LIB + '" 2>/dev/null)',
+    '  case "${rpu_sha%% *}" in',
+    '    ' + C1_RPU_SHA256 + ') DOVIP7="' + C1_DOVIP7 + '" ;;',
+    '    *) log "P7 parser skipped: unrecognized librpu_m.so (${rpu_sha%% *})" ;;',
+    '  esac',
+    'fi',
     "# 1) Override the GStreamer plugins LG nerfed (guarded against double-mount).",
     libLoop,
     "# 2) Refresh the GStreamer registry (regenerated in /tmp, bound over the real path).",
     "#    A registry bound by an install without dtsdec is rebuilt, and so is one that",
-    "#    lists truehddec when it is not staged now, or the other way round.",
+    "#    lists truehddec or dovip7 when it is not staged now, or the other way round.",
     'REG="${GST_REGISTRY_1_0:-$BAKED_GST_REGISTRY}"',
     'if [ -n "$REG" ] && [ -f "$REG" ]; then',
     '  THD_REG=""',
     '  grep -q "/truehd116/libgsttruehddec.so" "$REG" && THD_REG=1',
+    '  P7_REG=""',
+    '  grep -q "/dovip7/libgstdovip7.so" "$REG" && P7_REG=1',
     '  if grep -q " $REG " /proc/mounts 2>/dev/null && { [ -z "$GST116" ] || grep -q "$GST116/libgstdtsdec.so" "$REG"; } &&',
-    '     [ "$THD_REG" = "${THD116:+1}" ]; then log "registry already overridden";',
+    '     [ "$THD_REG" = "${THD116:+1}" ] && [ "$P7_REG" = "${DOVIP7:+1}" ]; then log "registry already overridden";',
     '  else',
     '    log "refreshing GStreamer registry"',
     '    export GST_REGISTRY_1_0=/tmp/gst_1_0_registry.arm.bin',
-    '    D="$GST116${THD116:+${GST116:+:}$THD116}"',
+    '    D=""',
+    '    for d in "$GST116" "$THD116" "$DOVIP7"; do [ -n "$d" ] && D="${D:+$D:}$d"; done',
     '    if [ -n "$D" ]; then',
     '      # GST_PLUGIN_PATH_1_0 replaces GST_PLUGIN_PATH, so keep the one in use.',
     '      P=${GST_PLUGIN_PATH_1_0-${GST_PLUGIN_PATH-}}',
@@ -3942,6 +3960,13 @@ function cxInitScriptBody() {
     '    chown :compositor "$GST_REGISTRY_1_0" 2>/dev/null',
     '    mount -n --bind "$GST_REGISTRY_1_0" "$REG" || log "WARN: registry bind failed"',
     '  fi',
+    'fi',
+    "#    Create /run/dts25/p7-dv only once dovip7parse is confirmed in the live registry.",
+    'if [ -n "$DOVIP7" ] && [ -n "$REG" ] && grep -q " $REG " /proc/mounts 2>/dev/null &&',
+    '   GST_REGISTRY_1_0="$REG" GST_REGISTRY_UPDATE=no GST_REGISTRY_FORK=no /usr/bin/gst-inspect-1.0 dovip7parse >/dev/null 2>&1; then',
+    '  mkdir -p "$(dirname "$P7_DV")" && : > "$P7_DV"',
+    'else',
+    '  rm -f "$P7_DV"',
     'fi',
     "# 3) Raise avdec_dca priority + apply the stereo downmix coefficients.",
     "#    A rank file written by an install without dtsdec is rebuilt from LG's.",
@@ -3979,6 +4004,14 @@ function cxInitScriptBody() {
     'elif [ -z "$THD116" ] && grep -q "^truehddec=" "' + GSTCOOL_TMP + '" 2>/dev/null; then',
     '  new=$(sed \'/^truehddec=/d\' "' + GSTCOOL_TMP + '") && printf \'%s\\n\' "$new" > "' + GSTCOOL_TMP + '"',
     '  log "truehddec\'s rank removed"',
+    'fi',
+    'if [ -f "$P7_DV" ] && [ -f "' + GSTCOOL_TMP + '" ] && ! grep -q "^dovip7parse=" "' + GSTCOOL_TMP + '"; then',
+    '  new=$(sed \'/avdec_dca=/a\\',
+    "dovip7parse=" + C1_DOVIP7_RANK + "' \"" + GSTCOOL_TMP + '") && printf \'%s\\n\' "$new" > "' + GSTCOOL_TMP + '"',
+    '  if grep -q "^dovip7parse=" "' + GSTCOOL_TMP + '"; then log "dovip7parse ranked ' + C1_DOVIP7_RANK + '"; else log "WARN: could not rank dovip7parse"; fi',
+    'elif [ ! -f "$P7_DV" ] && grep -q "^dovip7parse=" "' + GSTCOOL_TMP + '" 2>/dev/null; then',
+    '  new=$(sed \'/^dovip7parse=/d\' "' + GSTCOOL_TMP + '") && printf \'%s\\n\' "$new" > "' + GSTCOOL_TMP + '"',
+    '  log "dovip7parse\'s rank removed"',
     'fi',
     "# 4) Passthrough opt-in (C1 dtsdec only): a watcher writes",
     '#    "<its pid> <soundOutput> <soundOutputDigital>" on every sound settings',
@@ -4095,11 +4128,15 @@ function cxEnable(c1) {
     'mkdir -p "' + CX_GST + '" || { log "FATAL: cannot create ' + CX_GST + '"; exit 0; }',
     'n=0; for f in "' + PAYLOAD_CX + '"/*.so; do [ -f "$f" ] && cp -f "$f" "' + CX_GST + '/" && n=$((n+1)); done',
     'log "staged $n .so from ' + PAYLOAD_CX + '"',
-    'rm -rf "' + C1_GST + '" "' + C1_THD + '"'
+    'rm -rf "' + C1_GST + '" "' + C1_THD + '" "' + C1_DOVIP7 + '"'
   ].concat(c1 ? [
     // Optional: without it, DTS decodes through the CX payload as before.
     'if mkdir -p "' + C1_GST + '" && cp -f "' + PAYLOAD_C1 + '/libgstdtsdec.so" "' + C1_GST + '/"; then log "staged the GStreamer 1.16 dtsdec";',
     'else rm -rf "' + C1_GST + '"; log "WARN: GStreamer 1.16 dtsdec not staged; DTS decodes with the CX payload only"; fi',
+    // C1 Dolby Vision Profile 7: matroska gated on /run/dts25/p7-dv + dovip7parse wrapper.
+    'if [ -f "' + PAYLOAD_C1 + '/libgstmatroska.so" ]; then cp -f "' + PAYLOAD_C1 + '/libgstmatroska.so" "' + CX_GST + '/libgstmatroska.so" && log "staged the P7 matroskademux"; fi',
+    'if [ -f "' + PAYLOAD_C1 + '/libgstdovip7.so" ] && mkdir -p "' + C1_DOVIP7 + '" && cp -f "' + PAYLOAD_C1 + '/libgstdovip7.so" "' + C1_DOVIP7 + '/"; then log "staged the P7 HEVC wrapper";',
+    'else rm -rf "' + C1_DOVIP7 + '"; fi',
     // Only with the experimental TrueHD switch on. Without it TrueHD is silent, as on a stock C1.
     'if [ -f "' + C1_THD_FLAG + '" ]; then',
     '  ' + c1TrueHdStage() + ' || log "WARN: TrueHD decoder not staged; TrueHD stays silent"',
@@ -4153,7 +4190,7 @@ function cxDisable() {
     lines.push('cx_umount "' + dst + '"');
   });
   lines.push('cx_umount "' + GSTCOOL + '"');
-  lines.push('rm -f "' + GSTCOOL_TMP + '" 2>/dev/null');
+  lines.push('rm -f "' + GSTCOOL_TMP + '" "' + W25_P7_DV + '" 2>/dev/null');
   // Unmount registry bind using the baked path, if any.
   lines.push('if [ -f "' + CX_ENV_CONF + '" ]; then . "' + CX_ENV_CONF + '"; if [ -n "${BAKED_GST_REGISTRY:-}" ]; then cx_umount "$BAKED_GST_REGISTRY"; fi; fi');
   lines.push('log "=== disable (cx) done ==="');

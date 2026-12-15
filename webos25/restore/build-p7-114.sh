@@ -112,7 +112,7 @@ echo "=== DV7 matroska patch OK ==="
 # requires LG's out-of-tree gstreamer-subtitle-1.0 library which is not built
 # by gst-plugins-base's meson.build. We only build gst/matroska.
 # ---------------------------------------------------------------------------
-sed -i "/subdir('isomp4_1_8')/d" "$CTX/src/gst-plugins-good/gst/meson.build"
+perl -0pi -e "s/^subdir\('isomp4_1_8'\)\n//m" "$CTX/src/gst-plugins-good/gst/meson.build"
 
 cat > "$CTX/cross-armel.txt" <<'EOF'
 [binaries]
@@ -197,6 +197,8 @@ verify() {
 
 verify matroska
 verify dovip7
+arm-linux-gnueabi-readelf -d "\$OUT/libgstmatroska.so" | grep -Fq 'libbz2.so' \
+  || { echo "ERROR: libbz2 not linked in libgstmatroska.so"; exit 1; }
 grep -aFq 'without our RPU parser' "\$OUT/libgstmatroska.so" \
   || { echo "ERROR: DV7 gate string missing in libgstmatroska.so"; exit 1; }
 grep -aFq '/run/dts25/p7-dv' "\$OUT/libgstmatroska.so" \
@@ -217,7 +219,7 @@ RUN dpkg --add-architecture armel && \\
     DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=120 -o Acquire::http::Pipeline-Depth=0 install -y --no-install-recommends \\
       build-essential gcc-arm-linux-gnueabi g++-arm-linux-gnueabi \\
       meson ninja-build pkg-config flex bison python3 \\
-      libglib2.0-dev-bin libglib2.0-dev:armel zlib1g-dev:armel \\
+      libglib2.0-dev-bin libglib2.0-dev:armel zlib1g-dev:armel libbz2-dev:armel \\
       file binutils && \\
     rm -rf /var/lib/apt/lists/*
 COPY cross-armel.txt /cross-armel.txt

@@ -771,9 +771,6 @@ w25_p7_parser_ready() {
     # C2 43.22.27, G3 43.22.04 and C4 43.21.96: same ABI and parser size, P7 shown as
     # Dolby Vision on the C2 (#83).
     0b9a2d14c354a4219eac35520270b7713bf1450e402adaa1007c60e0737cf39a) ;;
-    # C1 OLED55C1RLA on webOS 6.4.0 (03.41.05): same callback/header/DM/L5 layout,
-    # parser size 17082016; verified on P7 FEL remuxes.
-    2c1217c42728590168f3a29a3e9f95ed382d482423827552f1b6401bb8a738b3) ;;
     *) w25_log "P7 parser skipped: unrecognized native RPU library"; return 1 ;;
   esac
   if ! p7_deps=$(LD_LIBRARY_PATH="$MYLIBS" LD_TRACE_LOADED_OBJECTS=1 "$LD_SO" "$MYPARSE" 2>&1) ||
