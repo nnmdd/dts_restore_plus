@@ -49,7 +49,7 @@ function tv(kind, c1Kill) {
     'grep -v " $t " "' + r + '/proc/mounts" > "' + r + '/m"; mv "' + r + '/m" "' + r + '/proc/mounts"');
   exe(path.join(bin, "chown"), "exit 0");
   exe(path.join(bin, "gst-inspect-1.0"),
-    'if [ "${GST_REGISTRY_UPDATE:-}" = no ]; then grep -q "/dovip7" "$GST_REGISTRY_1_0" 2>/dev/null; exit $?; fi; ' +
+    'if [ "${GST_REGISTRY_UPDATE:-}" = no ]; then grep -q "/dovip7" "$GST_REGISTRY_1_0" "' + r + '/tmp/gst_1_0_registry.arm.bin" 2>/dev/null; exit $?; fi; ' +
     'echo "${GST_PLUGIN_PATH_1_0-unset}" > "' + r + '/inspect.path"; ' +
     'printf "stock %s" "${GST_PLUGIN_PATH_1_0:-}" > "$GST_REGISTRY_1_0"');
   // One settings line, then the subscription stays open a few seconds.
