@@ -166,7 +166,8 @@ dovi_normalize_create (void)
   conf.flags[5] = 1; /* preserve parsed data; don't classify MEL */
   conf.flags[6] = 1; /* legal sequence changes within a stream */
   size = query (&conf);
-  if (size != 17354416) goto fail; /* verified webOS 25 native ABI */
+  /* Verified native ABIs: webOS 25 (17354416) and webOS 6.4 / C1 (17082016). */
+  if (size != 17354416 && size != 17082016) goto fail;
   s->parser = g_try_malloc0 (size);
   s->dm = g_try_malloc0 (67396);
   s->output = g_byte_array_new ();
@@ -320,6 +321,20 @@ dovi_normalize_buffer (GstElement *element, GstBuffer *input,
     }
     if (end - nal < 2 || available < prefix + 2)
       goto fail;
+#ifdef DOVI_STRIP_EL
+    if (((header[prefix] >> 1) & 0x3f) == 63) {
+      failure = "could not assemble the stripped AU";
+      if (!result)
+        result = gst_buffer_new ();
+      if (offset > last && !gst_buffer_copy_into (result, input,
+              GST_BUFFER_COPY_MEMORY, last, offset - last))
+        goto fail;
+      last = end;
+      failure = "invalid NAL framing";
+      offset = end;
+      continue;
+    }
+#endif
     if (header[prefix] == 0x7c && header[prefix + 1] == 1) {
       guint8 *replacement;
       gsize replacement_size, payload_end = end;

@@ -32,15 +32,20 @@ read_callback (gpointer ctx, gint event, gpointer sequence, guint8 *header,
 static gpointer
 reader (DoviNormalize *api, Parsed *parsed)
 {
+  gint (*query) (gpointer) = dlsym (api->library, "dv_md_parser_mem_query");
   gint (*init) (gpointer, gpointer) = dlsym (api->library, "dv_md_parser_init");
   DoviNativeConf conf = { 0 };
-  gpointer handle = g_malloc0 (17354416);
+  gint size;
+  gpointer handle;
   conf.callback = read_callback;
   conf.context = parsed;
   conf.flags[0] = 1;
   conf.flags[1] = 2;
   conf.flags[5] = 1;
   conf.flags[6] = 1;
+  size = query (&conf);
+  g_assert_true (size == 17354416 || size == 17082016);
+  handle = g_malloc0 (size);
   g_assert_cmpint (init (handle, &conf), ==, 0);
   return handle;
 }
