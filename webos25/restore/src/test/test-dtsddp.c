@@ -1364,11 +1364,40 @@ static void test_truehd (const gchar *dir)
   g_assert_cmpuint (mat_ref->len, >=, 5 * DDP_HBR_CHUNK);
   expected_chunks = mat_ref->len / DDP_HBR_CHUNK;
 
-  g_assert_true (gst_element_register (NULL, "truehddec", GST_RANK_NONE, fake_thd_dec_get_type ()));
   g_mkdir_with_parents (DDP_PARAMS, 0700);
   param ("es_ch", "8\n");
   param ("es_rate", "192000\n");
   param ("es_out", "1\n");
+
+  /* No-fallback case (truehddec not staged): on refusal (ddp-test=0 or TV speakers),
+   * truehdsilence outputs silent PCM so the sink prerolls and leaves ASYNC cleanly. */
+  {
+    GstState state = GST_STATE_NULL;
+    start_truehd ("0");
+    g_assert_cmpint (push_data (thd + g_array_index (aus, gsize, 0), g_array_index (aus, gsize, 1), 0, FALSE),
+        ==, GST_FLOW_OK);
+    g_assert_cmpint (decs_made, ==, 0);
+    g_assert_null (bin->conv);
+    g_assert_cmpuint (count (FALSE), ==, 1);
+    g_assert_true (all (nth (0, FALSE), 0x00));
+    g_assert_cmpint (gst_element_get_state (player, &state, NULL, 0), ==, GST_STATE_CHANGE_SUCCESS);
+    g_assert_cmpint (state, ==, GST_STATE_PLAYING);
+    stop ();
+
+    g_atomic_int_set (&fake_receiver, 0);
+    start_truehd ("2");
+    g_assert_cmpint (push_data (thd + g_array_index (aus, gsize, 0), g_array_index (aus, gsize, 1), 0, FALSE),
+        ==, GST_FLOW_OK);
+    g_assert_cmpint (decs_made, ==, 0);
+    g_assert_cmpuint (count (FALSE), ==, 1);
+    g_assert_true (all (nth (0, FALSE), 0x00));
+    g_assert_cmpint (gst_element_get_state (player, &state, NULL, 0), ==, GST_STATE_CHANGE_SUCCESS);
+    g_assert_cmpint (state, ==, GST_STATE_PLAYING);
+    stop ();
+    g_atomic_int_set (&fake_receiver, 1);
+  }
+
+  g_assert_true (gst_element_register (NULL, "truehddec", GST_RANK_NONE, fake_thd_dec_get_type ()));
 
   /* Gate 1: TrueHD requires HBR; without the marker it stays on truehddec. */
   g_unlink (DDP_HBR_MARKER);
@@ -1422,7 +1451,55 @@ static void test_truehd (const gchar *dir)
     g_assert_cmpuint (g_array_index (fed, GstClockTime, i), ==, (GstClockTime) i * DDP_GROUP);
     g_assert_true (holds (nth (i, TRUE), mat_ref->data + (gsize) i * DDP_HBR_CHUNK, DDP_HBR_CHUNK));
   }
+  /* Independent framing check: IEC 61937 TrueHD MAT 2.0 header every 61440 bytes. */
+  {
+    static const guint8 mat_hdr[8] = { 0xf8, 0x72, 0x4e, 0x1f, 0x00, 0x16, 0xef, 0xf0 };
+    GByteArray *es_stream = g_byte_array_sized_new (expected_chunks * DDP_HBR_CHUNK);
+    guint bursts_checked = 0;
+    for (guint i = 0; i < expected_chunks; i++) {
+      GstMapInfo m;
+      gst_buffer_map (nth (i, TRUE), &m, GST_MAP_READ);
+      g_byte_array_append (es_stream, m.data, (guint) m.size);
+      gst_buffer_unmap (nth (i, TRUE), &m);
+    }
+    for (gsize off = 0; off + 8 <= es_stream->len; off += DDP_MAT_BURST) {
+      g_assert_cmpmem (es_stream->data + off, 8, mat_hdr, 8);
+      bursts_checked++;
+    }
+    g_assert_cmpuint (bursts_checked, >=, 8);
+    g_byte_array_unref (es_stream);
+  }
   g_assert_true (all (nth (0, FALSE), 0x11));
+
+  /* New stream without a flush: a partial MAT frame from the old stream must not leak. */
+  g_ptr_array_set_size (sunk, 0);
+  g_array_set_size (fed, 0);
+  for (guint i = 0; i < 10; i++) {
+    gsize off = g_array_index (aus, gsize, i * 2);
+    gsize len = g_array_index (aus, gsize, i * 2 + 1);
+    g_assert_cmpint (push_data (thd + off, len, 5 * GST_SECOND + (GstClockTime) i * GST_SECOND / 1200, FALSE),
+        ==, GST_FLOW_OK);
+  }
+  {
+    GstSegment seg;
+    GstCaps *caps = gst_caps_from_string ("audio/x-true-hd,framed=true,rate=48000,channels=6");
+    push_event (gst_event_new_stream_start ("t2"));
+    push_event (gst_event_new_caps (caps));
+    gst_caps_unref (caps);
+    gst_segment_init (&seg, GST_FORMAT_TIME);
+    push_event (gst_event_new_segment (&seg));
+  }
+  g_ptr_array_set_size (sunk, 0);
+  g_array_set_size (fed, 0);
+  for (guint i = 0; i < n_aus; i++) {
+    gsize off = g_array_index (aus, gsize, i * 2);
+    gsize len = g_array_index (aus, gsize, i * 2 + 1);
+    GstClockTime pts = 20 * GST_SECOND + (GstClockTime) i * GST_SECOND / 1200;
+    g_assert_cmpint (push_data (thd + off, len, pts, FALSE), ==, GST_FLOW_OK);
+  }
+  g_assert_cmpuint (count (TRUE), ==, expected_chunks);
+  g_assert_cmpuint (g_array_index (fed, GstClockTime, 0), ==, 20 * GST_SECOND);
+  g_assert_true (holds (nth (0, TRUE), mat_ref->data, DDP_HBR_CHUNK));
 
   /* Seek: FLUSH_STOP resets MAT accumulator and queue, new timeline starts cleanly. */
   g_ptr_array_set_size (sunk, 0);

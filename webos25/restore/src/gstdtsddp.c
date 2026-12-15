@@ -153,14 +153,23 @@ typedef struct
 } GstTruehd2Eac3;
 typedef struct { GstElementClass parent; } GstTruehd2Eac3Class;
 
+typedef struct
+{
+  GstElement parent;
+  GstPad *sinkpad, *srcpad;
+} GstTruehdSilence;
+typedef struct { GstElementClass parent; } GstTruehdSilenceClass;
+
 GType gst_dtsddp_get_type (void);
 GType gst_truehdddp_get_type (void);
 GType gst_dts2eac3_get_type (void);
 GType gst_truehd2eac3_get_type (void);
+GType gst_truehdsilence_get_type (void);
 G_DEFINE_TYPE (GstDtsDdp, gst_dtsddp, GST_TYPE_BIN)
 G_DEFINE_TYPE (GstTruehdDdp, gst_truehdddp, GST_TYPE_BIN)
 G_DEFINE_TYPE (GstDts2Eac3, gst_dts2eac3, GST_TYPE_ELEMENT)
 G_DEFINE_TYPE (GstTruehd2Eac3, gst_truehd2eac3, GST_TYPE_ELEMENT)
+G_DEFINE_TYPE (GstTruehdSilence, gst_truehdsilence, GST_TYPE_ELEMENT)
 
 /* ---- shared between the two elements ---- */
 
@@ -757,7 +766,11 @@ truehd2eac3_event (GstPad * pad, GstObject * parent, GstEvent * event)
       return ret;
     }
     case GST_EVENT_STREAM_START:
-      self->synced = FALSE;
+      gst_adapter_clear (self->adapter);
+      self->fifo_len = 0;
+      truehd2eac3_reset_mux (self);
+      self->next_pts = GST_CLOCK_TIME_NONE;
+      self->discont = TRUE;
       break;
     case GST_EVENT_SEGMENT:
     case GST_EVENT_EOS:
@@ -820,6 +833,65 @@ gst_truehd2eac3_class_init (GstTruehd2Eac3Class * klass)
   gst_element_class_set_static_metadata (element, "TrueHD to silent E-AC-3", "Codec/Parser/Audio",
       "Drives LG's E-AC-3 decoder while TrueHD MAT bursts wait for its bitstream output",
       "DTS restore");
+}
+
+/* ---- truehdsilence: fallback when truehddec is not staged ---- */
+
+static GstStaticPadTemplate ddp_src = GST_STATIC_PAD_TEMPLATE ("src", GST_PAD_SRC,
+    GST_PAD_ALWAYS, GST_STATIC_CAPS ("audio/x-raw"));
+
+static GstFlowReturn
+truehdsilence_chain (GstPad * pad, GstObject * parent, GstBuffer * buffer)
+{
+  GstTruehdSilence *self = (GstTruehdSilence *) parent;
+  GstBuffer *out = gst_buffer_new_allocate (NULL, 160, NULL);
+  (void) pad;
+
+  gst_buffer_memset (out, 0, 0, 160);
+  GST_BUFFER_PTS (out) = GST_BUFFER_PTS (buffer);
+  GST_BUFFER_DURATION (out) = GST_SECOND / 1200;
+  gst_buffer_unref (buffer);
+  return gst_pad_push (self->srcpad, out);
+}
+
+static gboolean
+truehdsilence_event (GstPad * pad, GstObject * parent, GstEvent * event)
+{
+  GstTruehdSilence *self = (GstTruehdSilence *) parent;
+
+  if (GST_EVENT_TYPE (event) == GST_EVENT_CAPS) {
+    GstCaps *caps = gst_caps_new_simple ("audio/x-raw", "format", G_TYPE_STRING, "S16LE",
+        "layout", G_TYPE_STRING, "interleaved", "rate", G_TYPE_INT, 48000,
+        "channels", G_TYPE_INT, 2, NULL);
+    gboolean ret;
+    gst_event_unref (event);
+    ret = gst_pad_push_event (self->srcpad, gst_event_new_caps (caps));
+    gst_caps_unref (caps);
+    return ret;
+  }
+  return gst_pad_event_default (pad, parent, event);
+}
+
+static void
+gst_truehdsilence_init (GstTruehdSilence * self)
+{
+  self->sinkpad = gst_pad_new_from_static_template (&truehd_sink_factory, "sink");
+  gst_pad_set_chain_function (self->sinkpad, truehdsilence_chain);
+  gst_pad_set_event_function (self->sinkpad, truehdsilence_event);
+  gst_element_add_pad (GST_ELEMENT (self), self->sinkpad);
+  self->srcpad = gst_pad_new_from_static_template (&ddp_src, "src");
+  gst_element_add_pad (GST_ELEMENT (self), self->srcpad);
+}
+
+static void
+gst_truehdsilence_class_init (GstTruehdSilenceClass * klass)
+{
+  GstElementClass *element = GST_ELEMENT_CLASS (klass);
+
+  gst_element_class_add_static_pad_template (element, &truehd_sink_factory);
+  gst_element_class_add_static_pad_template (element, &ddp_src);
+  gst_element_class_set_static_metadata (element, "TrueHD silent fallback", "Codec/Decoder/Audio",
+      "Outputs silent stereo PCM when truehddec is not installed", "DTS restore");
 }
 
 /* ---- dtsddp ---- */
@@ -1208,16 +1280,6 @@ ddp_input (GstPad * pad, GstPadProbeInfo * info, gpointer data)
     GstEvent *event = GST_PAD_PROBE_INFO_EVENT (info);
     if (lost && GST_EVENT_TYPE (event) == GST_EVENT_STREAM_START)
       ddp_fail (self, "the sound output is not the receiver");
-    if (self->truehd && !self->dtsdec && !self->decided
-        && GST_EVENT_TYPE (event) == GST_EVENT_CAPS) {
-      GstCaps *caps = NULL;
-      gint rate = 0;
-      gst_event_parse_caps (event, &caps);
-      if (!caps || !gst_structure_has_field (gst_caps_get_structure (caps, 0), "rate")
-          || (gst_structure_get_int (gst_caps_get_structure (caps, 0), "rate", &rate)
-              && (rate == 48000 || rate == 96000 || rate == 192000)))
-        ddp_decide (self, NULL);
-    }
     return GST_PAD_PROBE_OK;
   }
   if (fall_back)
@@ -1269,9 +1331,6 @@ gst_dtsddp_handle_message (GstBin * bin, GstMessage * message)
   GST_BIN_CLASS (g_type_class_peek_parent (G_OBJECT_GET_CLASS (bin)))->handle_message (bin, message);
 }
 
-static GstStaticPadTemplate ddp_src = GST_STATIC_PAD_TEMPLATE ("src", GST_PAD_SRC,
-    GST_PAD_ALWAYS, GST_STATIC_CAPS ("audio/x-raw"));
-
 static void
 gst_dtsddp_init (GstDtsDdp * self)
 {
@@ -1294,6 +1353,8 @@ gst_dtsddp_init (GstDtsDdp * self)
   gst_element_add_pad (GST_ELEMENT (self), self->srcpad);
 
   self->dtsdec = gst_element_factory_make (self->truehd ? "truehddec" : "dtsdec", NULL);
+  if (!self->dtsdec && self->truehd)
+    self->dtsdec = gst_element_factory_make ("truehdsilence", NULL);
   if (self->dtsdec) {
     gst_bin_add (GST_BIN (self), self->dtsdec);
     ddp_target (self, self->dtsdec, self->dtsdec);
@@ -1356,5 +1417,6 @@ ddp_register (GstPlugin * plugin)
   return gst_element_register (plugin, "dts2eac3", GST_RANK_NONE, gst_dts2eac3_get_type ())
       && gst_element_register (plugin, "dtsddp", GST_RANK_NONE, gst_dtsddp_get_type ())
       && gst_element_register (plugin, "truehd2eac3", GST_RANK_NONE, gst_truehd2eac3_get_type ())
+      && gst_element_register (plugin, "truehdsilence", GST_RANK_NONE, gst_truehdsilence_get_type ())
       && gst_element_register (plugin, "truehdddp", GST_RANK_NONE, gst_truehdddp_get_type ());
 }
