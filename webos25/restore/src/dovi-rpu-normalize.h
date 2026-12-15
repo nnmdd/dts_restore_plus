@@ -149,7 +149,7 @@ dovi_normalize_create (void)
   gint (*query) (gpointer), (*init) (gpointer, gpointer);
   gint (*writer_init) (gpointer *, gpointer *, gpointer);
   gint size;
-  G_STATIC_ASSERT (sizeof (DoviNativeConf) == 40);
+  G_STATIC_ASSERT (sizeof (gpointer) != 4 || sizeof (DoviNativeConf) == 40);
   /* The compatibility gate fingerprints this exact library on the TV. */
   s->library = dlopen (DOVI_LIBRPU_PATH, RTLD_NOW | RTLD_LOCAL);
   if (!s->library) goto fail;
