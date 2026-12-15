@@ -107,6 +107,13 @@ grep -n 'map_type != 1685480259 && map_type != 1685485123' "$MKVDEMUX" \
   || { echo "PATCH FAILED: extradata not gated on dvcC/dvvC in $MKVDEMUX"; exit 1; }
 echo "=== DV7 matroska patch OK ==="
 
+# ---------------------------------------------------------------------------
+# LG meson bug (build-system only -- NOT a source patch): gst/isomp4_1_8
+# requires LG's out-of-tree gstreamer-subtitle-1.0 library which is not built
+# by gst-plugins-base's meson.build. We only build gst/matroska.
+# ---------------------------------------------------------------------------
+sed -i "/subdir('isomp4_1_8')/d" "$CTX/src/gst-plugins-good/gst/meson.build"
+
 cat > "$CTX/cross-armel.txt" <<'EOF'
 [binaries]
 c = 'arm-linux-gnueabi-gcc'
