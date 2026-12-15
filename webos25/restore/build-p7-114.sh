@@ -160,6 +160,8 @@ ninja -C "\$WORK/good" gst/matroska/libgstmatroska.so
 
 cp "\$WORK/good/gst/matroska/libgstmatroska.so" "\$OUT/"
 arm-linux-gnueabi-strip --strip-unneeded "\$OUT/libgstmatroska.so"
+# Debian's bz2 soname is libbz2.so.1.0; webOS only ships libbz2.so.1.
+patchelf --replace-needed libbz2.so.1.0 libbz2.so.1 "\$OUT/libgstmatroska.so"
 
 # Build libgstdovip7.so against the same 1.14.4 headers so one binary loads on 1.14..1.24+.
 CF=\$(pkg-config --cflags gstreamer-1.0)
@@ -197,8 +199,8 @@ verify() {
 
 verify matroska
 verify dovip7
-arm-linux-gnueabi-readelf -d "\$OUT/libgstmatroska.so" | grep -Fq 'libbz2.so' \
-  || { echo "ERROR: libbz2 not linked in libgstmatroska.so"; exit 1; }
+arm-linux-gnueabi-readelf -d "\$OUT/libgstmatroska.so" | grep -Fq '[libbz2.so.1]' \
+  || { echo "ERROR: libbz2.so.1 not linked in libgstmatroska.so"; exit 1; }
 grep -aFq 'without our RPU parser' "\$OUT/libgstmatroska.so" \
   || { echo "ERROR: DV7 gate string missing in libgstmatroska.so"; exit 1; }
 grep -aFq '/run/dts25/p7-dv' "\$OUT/libgstmatroska.so" \
@@ -220,7 +222,7 @@ RUN dpkg --add-architecture armel && \\
       build-essential gcc-arm-linux-gnueabi g++-arm-linux-gnueabi \\
       meson ninja-build pkg-config flex bison python3 \\
       libglib2.0-dev-bin libglib2.0-dev:armel zlib1g-dev:armel libbz2-dev:armel \\
-      file binutils && \\
+      file binutils patchelf && \\
     rm -rf /var/lib/apt/lists/*
 COPY cross-armel.txt /cross-armel.txt
 COPY build-inside.sh /build-inside.sh
